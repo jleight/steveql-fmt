@@ -23,16 +23,6 @@ jobs:
         with:
           cache: false
       - run: mise run lint
-      - name: Check the crate version matches the tag
-        # A prerelease such as v0.1.0-rc.2 expects 0.1.0.
-        run: |
-          want="${GITHUB_REF_NAME#v}"
-          want="${want%%-*}"
-          got="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          if [ "$got" != "$want" ]; then
-            echo "::error::Cargo.toml says $got, but the tag $GITHUB_REF_NAME needs $want."
-            exit 1
-          fi
 
   test:
     name: Test

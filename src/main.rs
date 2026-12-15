@@ -7,6 +7,13 @@ mod funcs;
 mod lsp;
 mod scan;
 
+/// The release version, which the release build takes from the git tag. Local
+/// builds report `Cargo.toml`'s placeholder.
+pub const VERSION: &str = match option_env!("STEVEQL_FMT_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::process::ExitCode;

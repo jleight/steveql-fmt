@@ -33,7 +33,7 @@ pub fn run() -> ExitCode {
                     },
                     "serverInfo": {
                         "name": "steveql-fmt",
-                        "version": env!("CARGO_PKG_VERSION")
+                        "version": crate::VERSION
                     }
                 });
                 send_response(&mut writer, id, result);

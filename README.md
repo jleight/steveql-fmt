@@ -87,10 +87,10 @@ mise run release:snapshot   # build the release archives into .cache/dist
 ```
 
 Pushing a `v*` tag publishes a release through
-`.github/workflows/release.yml`. The version in `Cargo.toml` must match the
-tag without any prerelease suffix, or the release stops before publishing, so
-bump it in the commit you tag. The release stays a draft until its signed
-packslip is attached, so mise never sees a release it can't install.
+`.github/workflows/release.yml`. The tag is the only version: the release
+builds it into the binary, and the version in `Cargo.toml` stays `0.0.0`. The
+release stays a draft until its signed packslip is attached, so mise never sees
+a release it can't install.
 
 ## Editor integration
 

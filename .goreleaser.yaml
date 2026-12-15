@@ -29,6 +29,9 @@ builds:
     flags:
       - --release
       - --locked
+    # The version comes from the tag, not Cargo.toml.
+    env:
+      - STEVEQL_FMT_VERSION={{ .Version }}
 
 # `mise use packslip:github.com/jleight/steveql-fmt` installs these. Windows
 # gets a zip, as Windows users expect.
