@@ -16,4 +16,13 @@ CREATE TEMPORARY SECRET (
     ,SCOPE          'https://api.example.com'
 );
 
-DROP SECRET s3_prod
+DROP SECRET s3_prod;
+
+CREATE OR REPLACE TEMPORARY SECRET cur (
+     TYPE           s3
+    ,KEY_ID         $1
+    ,SECRET         $2
+    ,SESSION_TOKEN  $3
+    ,REGION         $4
+    ,SCOPE          $5
+)

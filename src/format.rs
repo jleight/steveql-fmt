@@ -7,6 +7,7 @@
 //! laid out by hand on a 4-column alignment grid.
 
 use crate::funcs;
+use crate::scan::SENTINEL_PREFIX;
 
 mod ddl;
 use sqlparser::ast::{
@@ -1688,10 +1689,10 @@ impl Fmt {
             return s.to_string();
         }
         let mut out = s.to_string();
-        // Replace in descending index order so `$sqlfmtph1` is not a prefix
-        // collision with `$sqlfmtph10`.
+        // Replace in descending index order so `sqlfmtph1` is not a prefix
+        // collision with `sqlfmtph10`.
         for (i, original) in self.placeholders.iter().enumerate().rev() {
-            out = out.replace(&format!("$sqlfmtph{i}"), original);
+            out = out.replace(&format!("{SENTINEL_PREFIX}{i}"), original);
         }
         out
     }

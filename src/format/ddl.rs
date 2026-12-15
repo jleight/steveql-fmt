@@ -81,7 +81,7 @@ impl Fmt {
             clauses: vec![],
         }];
         items.extend(options.iter().map(|o| Item {
-            parts: vec![o.key.value.to_uppercase(), o.value.to_string()],
+            parts: vec![o.key.value.to_uppercase(), self.post(&o.value.to_string())],
             clauses: vec![],
         }));
         let comma_col = 4;

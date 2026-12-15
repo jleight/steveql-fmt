@@ -9,9 +9,11 @@
 //! small consumer that only inspects [`ChunkKind::Code`] regions.
 
 /// The placeholder sentinel `swap_placeholders` substitutes for psycopg-style
-/// `%s` / `%(name)s` and sqlc-style `@name` markers so sqlparser can parse the
-/// statement.
-pub const SENTINEL_PREFIX: &str = "$sqlfmtph";
+/// `%s` / `%(name)s`, sqlc-style `@name`, and Postgres-style `$1` markers so
+/// sqlparser can parse the statement. It's a plain word, so it parses wherever
+/// an identifier does, including spots that take no placeholder, like a
+/// `CREATE SECRET` option value.
+pub const SENTINEL_PREFIX: &str = "sqlfmtph";
 
 /// What a [`Chunk`] of source is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,10 +213,10 @@ pub fn scan_not_equals(src: &str) -> Vec<bool> {
     out
 }
 
-/// Replace psycopg-style placeholders (`%s`, `%(name)s`) and sqlc/SQLMesh-style
-/// ones (`@name`) with sqlparser-safe `$`-placeholders, returning the rewritten
-/// SQL and the originals (indexed by sentinel number). String literals and
-/// comments are left untouched.
+/// Replace psycopg-style placeholders (`%s`, `%(name)s`), sqlc/SQLMesh-style
+/// ones (`@name`), and Postgres-style ones (`$1`) with sentinel words, returning
+/// the rewritten SQL and the originals (indexed by sentinel number). String
+/// literals and comments are left untouched.
 pub fn swap_placeholders(src: &str) -> (String, Vec<String>) {
     let mut out = String::with_capacity(src.len());
     let mut originals = Vec::new();
@@ -238,7 +240,12 @@ pub fn swap_placeholders(src: &str) -> (String, Vec<String>) {
                 && matches!(b.get(k + 1), Some(&n) if n.is_ascii_alphabetic() || n == b'_')
                 && !(k > 0
                     && (b[k - 1].is_ascii_alphanumeric() || matches!(b[k - 1], b'_' | b'@')));
-            if percent || at {
+            // `$1`, but not the `$` inside an identifier like `a$1`.
+            let dollar = b[k] == b'$'
+                && matches!(b.get(k + 1), Some(&n) if n.is_ascii_digit())
+                && !(k > 0
+                    && (b[k - 1].is_ascii_alphanumeric() || matches!(b[k - 1], b'_' | b'$')));
+            if percent || at || dollar {
                 out.push_str(&chunk.text[copied..k]);
                 let pstart = k;
                 k += 1;
@@ -485,7 +492,7 @@ mod tests {
     #[test]
     fn placeholders_swap_positional_and_named() {
         let (out, originals) = swap_placeholders("where a = %s and b = %(name)s");
-        assert_eq!(out, "where a = $sqlfmtph0 and b = $sqlfmtph1");
+        assert_eq!(out, "where a = sqlfmtph0 and b = sqlfmtph1");
         assert_eq!(originals, vec!["%s".to_string(), "%(name)s".to_string()]);
     }
 
@@ -499,7 +506,7 @@ mod tests {
     #[test]
     fn placeholders_preserve_surrounding_multibyte_code() {
         let (out, originals) = swap_placeholders("café = %s");
-        assert_eq!(out, "café = $sqlfmtph0");
+        assert_eq!(out, "café = sqlfmtph0");
         assert_eq!(originals, vec!["%s".to_string()]);
     }
 
@@ -534,9 +541,16 @@ mod tests {
     }
 
     #[test]
+    fn placeholders_swap_dollar_numbers() {
+        let (out, originals) = swap_placeholders("a = $1 and b = c$2 and d = $10");
+        assert_eq!(out, "a = sqlfmtph0 and b = c$2 and d = sqlfmtph1");
+        assert_eq!(originals, vec!["$1".to_string(), "$10".to_string()]);
+    }
+
+    #[test]
     fn placeholders_swap_at_names() {
         let (out, originals) = swap_placeholders("a = @owner_id and b = @@x and c = d@e");
-        assert_eq!(out, "a = $sqlfmtph0 and b = @@x and c = d@e");
+        assert_eq!(out, "a = sqlfmtph0 and b = @@x and c = d@e");
         assert_eq!(originals, vec!["@owner_id".to_string()]);
     }
 }

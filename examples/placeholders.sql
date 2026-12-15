@@ -8,4 +8,9 @@ WHERE   tenant_id = %s
 SELECT  p.id
 FROM    principals  p
 WHERE   p.id = @owner_id
-        OR  p.owner_id = @owner_id
+        OR  p.owner_id = @owner_id;
+
+SELECT  id
+FROM    accounts
+WHERE   tenant_id = $1
+        AND region = $2
