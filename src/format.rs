@@ -29,6 +29,8 @@ pub struct Comment {
     pub trailing: bool,
     /// True if the comment comes before any code.
     pub leading: bool,
+    /// True if the comment trails the last line of code.
+    pub trails_end: bool,
     /// Rendered comment text including its `--` or `/* */` delimiters.
     pub text: String,
 }
@@ -120,6 +122,15 @@ impl Fmt {
             },
             // Anything we don't lay out by hand falls back to compact SQL.
             other => out.push(self.post(&other.to_string())),
+        }
+        // A comment trailing the statement's last line still trails it, even
+        // when the layout didn't place it (a statement rendered on one line).
+        if let Some(c) = self
+            .comments
+            .get(self.cursor.get())
+            .filter(|c| c.trails_end)
+        {
+            self.attach_trailing(c.line, &mut out);
         }
         // Any comments after the last anchored element (e.g. a trailing footer)
         // are emitted so nothing is ever dropped.

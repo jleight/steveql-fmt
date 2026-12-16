@@ -28,7 +28,7 @@ use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 use format::Comment;
 use scan::{
     has_ignore_directive, scan_not_equals, split_statements, swap_lock_strengths,
-    swap_placeholders, ChunkKind, Scanner,
+    swap_placeholders, terminate, ChunkKind, Scanner,
 };
 
 fn main() -> ExitCode {
@@ -168,16 +168,29 @@ pub(crate) fn format_statements(input: &str) -> (String, Vec<String>) {
     // the rest passed through unchanged.
     let mut pieces = Vec::new();
     let mut errors = Vec::new();
+    // Comments that followed a statement's last code but came before its `;`.
+    // A `;` after the code leaves them leading the next statement.
+    let mut carried = String::new();
     for (text, terminated) in split_statements(input) {
         if text.trim().is_empty() {
             continue;
         }
-        let (mut piece, err) = format_statement(&text);
+        let (piece, err) = format_statement(&text);
         errors.extend(err);
+        let piece = match carried.is_empty() {
+            true => piece,
+            false => format!("{}\n{piece}", std::mem::take(&mut carried)),
+        };
         if terminated {
-            piece.push(';');
+            let (stmt, after) = terminate(&piece);
+            pieces.push(stmt);
+            carried = after;
+        } else {
+            pieces.push(piece);
         }
-        pieces.push(piece);
+    }
+    if !carried.is_empty() {
+        pieces.push(carried);
     }
     (pieces.join("\n\n"), errors)
 }
@@ -323,6 +336,7 @@ fn collect_comments(src: &str) -> Vec<Comment> {
                     line: t.span.start.line,
                     trailing: t.span.start.line == last_code_line,
                     leading: last_code_line == 0,
+                    trails_end: false,
                     text,
                 });
             }
@@ -331,12 +345,16 @@ fn collect_comments(src: &str) -> Vec<Comment> {
                     line: t.span.start.line,
                     trailing: t.span.start.line == last_code_line,
                     leading: last_code_line == 0,
+                    trails_end: false,
                     text: format!("/*{c}*/"),
                 });
             }
             Token::Whitespace(_) => {}
             _ => last_code_line = t.span.end.line,
         }
+    }
+    for c in &mut comments {
+        c.trails_end = c.trailing && c.line == last_code_line;
     }
     comments
 }

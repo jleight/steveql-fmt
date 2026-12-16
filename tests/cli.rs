@@ -153,6 +153,15 @@ fn dollar_quoted_block_passes_through_as_one_statement() {
 }
 
 #[test]
+fn semicolon_goes_before_comments_that_end_a_statement() {
+    let input =
+        "select 1 -- one\n;\nselect 2; -- two\nlisten x -- three\n;\nselect 3\n-- after three\n;\n";
+    let expected = "SELECT  1;  -- one\n\nSELECT  2;  -- two\n\nLISTEN x;  -- three\n\nSELECT  3;\n\n-- after three\n";
+    assert_eq!(format(input), expected);
+    assert_eq!(format(expected), expected);
+}
+
+#[test]
 fn preserves_comments() {
     let out = format("-- header\nselect a, -- trailing\n b from t\n");
     assert!(out.contains("-- header"), "got:\n{out}");

@@ -365,6 +365,10 @@ become their own lines and trailing comments stay on the line they followed.
 Placement is best-effort — a comment buried deep inside an expression may be
 nudged to the nearest clause boundary — but no comment is ever dropped.
 
+A statement's `;` goes right after its last code, so a comment trailing that
+line stays after the `;`. Comments on their own lines between the last code and
+the `;` move below it, to lead the next statement.
+
 ## Development
 
 `examples/` holds one already-formatted file per formatting rule (named after

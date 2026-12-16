@@ -192,8 +192,10 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 /// Split SQL into statement chunks on top-level semicolons, returning each
-/// chunk's text and whether it was terminated by a `;`. Semicolons inside
-/// strings, comments, or brackets are ignored.
+/// chunk's text (without the `;`) and whether it was terminated by one.
+/// Semicolons inside strings, comments, or brackets are ignored. A `--`
+/// comment on the same line after the `;` trails the statement, so it stays
+/// in that statement's chunk.
 pub fn split_statements(src: &str) -> Vec<(String, bool)> {
     let mut chunks = Vec::new();
     let mut start = 0usize; // byte offset where the current statement begins
@@ -210,8 +212,17 @@ pub fn split_statements(src: &str) -> Vec<(String, bool)> {
                 b')' | b']' => depth -= 1,
                 b';' if depth <= 0 => {
                     let end = chunk.start + k;
-                    chunks.push((src[start..end].to_string(), true));
+                    let mut text = src[start..end].to_string();
                     start = end + 1;
+                    let rest = &src[start..];
+                    let comment = rest.trim_start_matches([' ', '\t']);
+                    if comment.starts_with("--") {
+                        let len = comment.find('\n').unwrap_or(comment.len());
+                        let comment_end = src.len() - comment.len() + len;
+                        text.push_str(&src[start..comment_end]);
+                        start = comment_end;
+                    }
+                    chunks.push((text, true));
                 }
                 _ => {}
             }
@@ -225,6 +236,32 @@ pub fn split_statements(src: &str) -> Vec<(String, bool)> {
         }
     }
     chunks
+}
+
+/// Put a `;` on a formatted statement right after its last code, ahead of
+/// any comment trailing that line. Returns the terminated statement and the
+/// comment lines that came after its last code: past the `;`, they lead the
+/// next statement.
+pub fn terminate(stmt: &str) -> (String, String) {
+    let Some(end) = Scanner::new(stmt)
+        .filter(|c| !matches!(c.kind, ChunkKind::LineComment | ChunkKind::BlockComment))
+        .filter_map(|c| {
+            let t = c.text.trim_end();
+            (!t.is_empty()).then(|| c.start + t.len())
+        })
+        .last()
+    else {
+        return (format!("{stmt};"), String::new());
+    };
+    let rest = &stmt[end..];
+    let line_end = Scanner::new(rest)
+        .filter(|c| c.kind == ChunkKind::Code)
+        .find_map(|c| c.text.find('\n').map(|k| c.start + k))
+        .unwrap_or(rest.len());
+    (
+        format!("{};{}", &stmt[..end], &rest[..line_end]),
+        rest[line_end..].trim().to_string(),
+    )
 }
 
 /// Scan the source for not-equal operators (outside strings and comments) in
@@ -503,6 +540,29 @@ mod tests {
                 (" select 2".to_string(), false)
             ]
         );
+    }
+
+    #[test]
+    fn split_keeps_a_comment_after_the_semicolon_on_its_line() {
+        assert_eq!(
+            split_statements("select 1; -- one\nselect 2;"),
+            vec![
+                ("select 1 -- one".to_string(), true),
+                ("\nselect 2".to_string(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn terminate_puts_the_semicolon_after_the_last_code() {
+        let t = terminate;
+        assert_eq!(t("select 1"), ("select 1;".into(), "".into()));
+        assert_eq!(t("select 1  -- t"), ("select 1;  -- t".into(), "".into()));
+        assert_eq!(
+            t("select 1  -- t\n-- footer\n/* more */"),
+            ("select 1;  -- t".into(), "-- footer\n/* more */".into())
+        );
+        assert_eq!(t("select '--'"), ("select '--';".into(), "".into()));
     }
 
     #[test]
