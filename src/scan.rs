@@ -1,7 +1,7 @@
 //! Lexical source scanning shared by the pre-parse passes.
 //!
 //! Several passes need to walk raw SQL while ignoring anything inside string
-//! literals and comments — splitting on top-level `;`, recording not-equal
+//! literals (single- or dollar-quoted) and comments — splitting on top-level `;`, recording not-equal
 //! spellings, and swapping placeholders. They used to each carry their own
 //! copy of the "skip strings and comments" loop, with subtly different escape
 //! handling. [`Scanner`] is the single place that logic lives now: it yields
@@ -20,8 +20,8 @@ pub const SENTINEL_PREFIX: &str = "sqlfmtph";
 pub enum ChunkKind {
     /// Ordinary SQL — the only region the consumers inspect.
     Code,
-    /// A single-quoted string literal, including its quotes (and any `''`
-    /// escapes within).
+    /// A string literal, including its quotes: single-quoted (with any `''`
+    /// escapes within) or dollar-quoted (`$$...$$`, `$tag$...$tag$`).
     Str,
     /// A `--` line comment, up to but not including the newline.
     LineComment,
@@ -39,8 +39,8 @@ pub struct Chunk<'a> {
     pub start: usize,
 }
 
-/// Splits source into [`Chunk`]s. All delimiters (`'`, `--`, `/* */`) are
-/// ASCII, so byte scanning never lands inside a multi-byte UTF-8 sequence and
+/// Splits source into [`Chunk`]s. All delimiters (`'`, `$tag$`, `--`, `/* */`)
+/// are ASCII, so byte scanning never lands inside a multi-byte UTF-8 sequence and
 /// every slice falls on a char boundary.
 pub struct Scanner<'a> {
     src: &'a str,
@@ -59,8 +59,41 @@ impl<'a> Scanner<'a> {
             b'\'' => Some(ChunkKind::Str),
             b'-' if b.get(i + 1) == Some(&b'-') => Some(ChunkKind::LineComment),
             b'/' if b.get(i + 1) == Some(&b'*') => Some(ChunkKind::BlockComment),
+            b'$' if self.dollar_tag_at(i).is_some() => Some(ChunkKind::Str),
             _ => None,
         }
+    }
+
+    /// The length of the dollar-quote delimiter (`$$` or `$tag$`) starting at
+    /// byte `i`, if one does. A tag is an identifier without `$`. A `$` that
+    /// continues an identifier (`a$b$`) or starts a placeholder (`$1`) isn't
+    /// one.
+    fn dollar_tag_at(&self, i: usize) -> Option<usize> {
+        let b = self.src.as_bytes();
+        if b[i] != b'$' || (i > 0 && is_ident_byte(b[i - 1])) {
+            return None;
+        }
+        let mut j = i + 1;
+        if b.get(j)
+            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        {
+            while b.get(j).is_some_and(|c| is_ident_byte(*c) && *c != b'$') {
+                j += 1;
+            }
+        }
+        (b.get(j) == Some(&b'$')).then_some(j + 1 - i)
+    }
+
+    /// Advance past a dollar-quoted string whose opening delimiter is at
+    /// `self.pos`, through the matching closing delimiter. An unterminated
+    /// one runs to end-of-source.
+    fn consume_dollar_string(&mut self, delim_len: usize) {
+        let delim = &self.src[self.pos..self.pos + delim_len];
+        let body = self.pos + delim_len;
+        self.pos = match self.src[body..].find(delim) {
+            Some(k) => body + k + delim_len,
+            None => self.src.len(),
+        };
     }
 
     /// Advance past a string literal whose opening quote is at `self.pos`.
@@ -124,7 +157,10 @@ impl<'a> Iterator for Scanner<'a> {
         let start = self.pos;
         let kind = match self.delim_at(start) {
             Some(ChunkKind::Str) => {
-                self.consume_string();
+                match self.dollar_tag_at(start) {
+                    Some(len) => self.consume_dollar_string(len),
+                    None => self.consume_string(),
+                }
                 ChunkKind::Str
             }
             Some(ChunkKind::LineComment) => {
@@ -148,6 +184,11 @@ impl<'a> Iterator for Scanner<'a> {
             start,
         })
     }
+}
+
+/// Whether `b` can appear inside an unquoted identifier.
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
 }
 
 /// Split SQL into statement chunks on top-level semicolons, returning each
@@ -418,6 +459,28 @@ mod tests {
     }
 
     #[test]
+    fn scanner_reads_dollar_quoted_strings() {
+        use ChunkKind::*;
+        assert_eq!(
+            kinds("a $$b; 'c$$ d"),
+            vec![(Code, "a "), (Str, "$$b; 'c$$"), (Code, " d")]
+        );
+        // Only the matching tag closes it.
+        assert_eq!(
+            kinds("$fn$ $$ x $fn$;"),
+            vec![(Str, "$fn$ $$ x $fn$"), (Code, ";")]
+        );
+        assert_eq!(kinds("$q$open"), vec![(Str, "$q$open")]);
+    }
+
+    #[test]
+    fn scanner_dollar_in_identifiers_and_placeholders_is_code() {
+        use ChunkKind::*;
+        assert_eq!(kinds("a$b$ c"), vec![(Code, "a$b$ c")]);
+        assert_eq!(kinds("$1 + $2"), vec![(Code, "$1 + $2")]);
+    }
+
+    #[test]
     fn scanner_lone_dash_and_slash_are_code() {
         use ChunkKind::*;
         // A single `-` or `/` is arithmetic, not a comment.
@@ -463,6 +526,10 @@ mod tests {
         assert_eq!(
             split_statements("select arr[1;2]"),
             vec![("select arr[1;2]".to_string(), false)]
+        );
+        assert_eq!(
+            split_statements("do $$ begin perform 1; end $$"),
+            vec![("do $$ begin perform 1; end $$".to_string(), false)]
         );
         assert_eq!(
             split_statements("select (1;2)"),

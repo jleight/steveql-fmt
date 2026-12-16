@@ -1,4 +1,5 @@
-//! DDL layouts: `CREATE TABLE`, `CREATE SECRET`, and `ALTER TABLE`.
+//! DDL layouts: `CREATE TABLE`, `CREATE SECRET`, `CREATE FUNCTION`, and
+//! `ALTER TABLE`.
 //!
 //! Each statement is a header line followed by a list of items with leading
 //! commas. An item is a few aligned parts (a column's name, type, nullability,
@@ -6,10 +7,11 @@
 //! last part may be several clauses stacked one per line, lined up under the
 //! first the way `AND` lines up under `ON`.
 
-use super::{align_after, pad, pad_to, Fmt};
+use super::{align_after, indent_code_lines, pad, pad_to, sql_function_body, Fmt};
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CreateTable,
-    Expr, ForeignKeyConstraint, Ident, RenameTableNameKind, SecretOption, TableConstraint,
+    AlterColumnOperation, AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CreateFunction,
+    CreateFunctionBody, CreateTable, Expr, ForeignKeyConstraint, Ident, OperateFunctionArg,
+    RenameTableNameKind, SecretOption, TableConstraint, Value,
 };
 
 /// One item of a list: its aligned leading parts, then clauses stacked at the
@@ -84,20 +86,156 @@ impl Fmt {
             parts: vec![o.key.value.to_uppercase(), self.post(&o.value.to_string())],
             clauses: vec![],
         }));
+        let mut out = vec![format!("{} (", self.post(header))];
+        out.extend(self.ddl_items(&items));
+        out.push(")".to_string());
+        Some(out)
+    }
+
+    /// `CREATE FUNCTION name(` with one argument per line, then `)` and each
+    /// option on its own line, values aligned, then the body: a `LANGUAGE
+    /// sql` body is formatted as SQL, any other is left as written. `None`
+    /// for a function with options or a body this can't lay out.
+    pub(super) fn create_function(&self, cf: &CreateFunction) -> Option<Vec<String>> {
+        if cf.determinism_specifier.is_some()
+            || cf.remote_connection.is_some()
+            || cf.using.is_some()
+            || cf.options.is_some()
+        {
+            return None;
+        }
+        let body = match &cf.function_body {
+            None => None,
+            Some(CreateFunctionBody::AsBeforeOptions {
+                body: Expr::Value(v),
+                link_symbol: None,
+            }) => match &v.value {
+                Value::DollarQuotedString(d) => Some(d),
+                _ => return None,
+            },
+            _ => return None,
+        };
+
+        let bare = CreateFunction {
+            args: None,
+            return_type: None,
+            language: None,
+            behavior: None,
+            called_on_null: None,
+            parallel: None,
+            security: None,
+            set_params: Vec::new(),
+            function_body: None,
+            ..cf.clone()
+        };
+        let header = self.post(&bare.to_string());
+        let mut out = match cf.args.as_deref() {
+            None => vec![header],
+            Some([]) => vec![format!("{header}()")],
+            Some(args) => {
+                let items: Vec<Item> = args.iter().map(|a| self.argument_item(a)).collect();
+                let mut out = vec![format!("{header}(")];
+                out.extend(self.ddl_items(&items));
+                out.push(")".to_string());
+                out
+            }
+        };
+
+        // Each option is a keyword and, when it has one, a value.
+        let mut options: Vec<Vec<String>> = Vec::new();
+        if let Some(t) = &cf.return_type {
+            options.push(vec![
+                "RETURNS".to_string(),
+                self.data_type_text(&t.to_string()),
+            ]);
+        }
+        if let Some(l) = &cf.language {
+            options.push(vec!["LANGUAGE".to_string(), l.to_string()]);
+        }
+        if let Some(b) = &cf.behavior {
+            options.push(vec![b.to_string()]);
+        }
+        if let Some(c) = &cf.called_on_null {
+            options.push(vec![c.to_string()]);
+        }
+        let keyword_and_value = |s: String| -> Vec<String> {
+            match s.split_once(' ') {
+                Some((kw, value)) => vec![kw.to_string(), value.to_string()],
+                None => vec![s],
+            }
+        };
+        options.extend(cf.parallel.iter().map(|p| keyword_and_value(p.to_string())));
+        options.extend(cf.security.iter().map(|p| keyword_and_value(p.to_string())));
+        options.extend(
+            cf.set_params
+                .iter()
+                .map(|p| keyword_and_value(self.post(&p.to_string()))),
+        );
+        let items: Vec<Item> = options
+            .into_iter()
+            .map(|parts| Item {
+                parts,
+                clauses: vec![],
+            })
+            .collect();
+        out.extend(self.aligned_items(&items, 0).into_iter().flatten());
+
+        if let Some(d) = body {
+            let tag = format!("${}$", d.tag.as_deref().unwrap_or(""));
+            let text = match sql_function_body(cf) {
+                Some(src) => self.function_body(src),
+                None => d.value.clone(),
+            };
+            out.push(format!("AS {tag}{text}{tag}"));
+        }
+        Some(out)
+    }
+
+    /// A `LANGUAGE sql` body formatted as SQL, on its own lines indented one
+    /// tabstop, or as written (with a warning) if it can't be.
+    fn function_body(&self, src: &str) -> String {
+        let (formatted, errors) = crate::format_statements(src);
+        if !errors.is_empty() {
+            self.warn(format!(
+                "left a function body unchanged: {}",
+                errors.join("; ")
+            ));
+            return src.to_string();
+        }
+        format!("\n{}\n", indent_code_lines(&formatted, 4))
+    }
+
+    /// A function argument: mode and name, type, and default as aligned parts.
+    fn argument_item(&self, a: &OperateFunctionArg) -> Item {
+        let mut parts = Vec::new();
+        let name: Vec<String> = a
+            .mode
+            .iter()
+            .map(|m| m.to_string())
+            .chain(a.name.iter().map(|n| n.to_string()))
+            .collect();
+        if !name.is_empty() {
+            parts.push(name.join(" "));
+        }
+        parts.push(self.data_type(&a.data_type));
+        let clauses = a
+            .default_expr
+            .iter()
+            .map(|e| format!("DEFAULT {}", self.inline(e)))
+            .collect();
+        Item { parts, clauses }
+    }
+
+    /// Items one per line under leading commas at the list's indent; with
+    /// more than one, the content moves past the comma.
+    fn ddl_items(&self, items: &[Item]) -> Vec<String> {
         let comma_col = 4;
         let content = if items.len() > 1 {
             comma_col + 1
         } else {
             comma_col
         };
-        let mut out = vec![format!("{} (", self.post(header))];
-        out.extend(lead_commas(
-            self.aligned_items(&items, content),
-            comma_col,
-            content,
-        ));
-        out.push(")".to_string());
-        Some(out)
+        lead_commas(self.aligned_items(items, content), comma_col, content)
     }
 
     /// `ALTER TABLE name` with one action per line below it: the action's
@@ -114,18 +252,8 @@ impl Fmt {
             .iter()
             .map(|op| self.action_item(op))
             .collect();
-        let comma_col = 4;
-        let content = if items.len() > 1 {
-            comma_col + 1
-        } else {
-            comma_col
-        };
         let mut out = vec![header];
-        out.extend(lead_commas(
-            self.aligned_items(&items, content),
-            comma_col,
-            content,
-        ));
+        out.extend(self.ddl_items(&items));
         Some(out)
     }
 
@@ -219,7 +347,12 @@ impl Fmt {
 
     /// A data type, with a space after each comma (`NUMERIC(12, 2)`).
     fn data_type(&self, t: &sqlparser::ast::DataType) -> String {
-        space_commas(&self.post(&t.to_string()))
+        self.data_type_text(&t.to_string())
+    }
+
+    /// [`Self::data_type`] for a type already rendered (`SETOF INT`).
+    fn data_type_text(&self, t: &str) -> String {
+        space_commas(&self.post(t))
     }
 
     /// A table constraint's name (if any) and its clauses.

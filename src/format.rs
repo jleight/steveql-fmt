@@ -7,7 +7,7 @@
 //! laid out by hand on a 4-column alignment grid.
 
 use crate::funcs;
-use crate::scan::SENTINEL_PREFIX;
+use crate::scan::{ChunkKind, Scanner, SENTINEL_PREFIX};
 
 mod ddl;
 use sqlparser::ast::{
@@ -19,7 +19,7 @@ use sqlparser::ast::{
     SetOperator, SetQuantifier, Spanned, Statement, TableAlias, TableFactor, TableObject,
     TableSampleKind, TableWithJoins, Update, Values, WindowType,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// A source comment to be re-attached during formatting.
 pub struct Comment {
@@ -27,6 +27,8 @@ pub struct Comment {
     pub line: u64,
     /// True if the comment trailed code on the same line.
     pub trailing: bool,
+    /// True if the comment comes before any code.
+    pub leading: bool,
     /// Rendered comment text including its `--` or `/* */` delimiters.
     pub text: String,
 }
@@ -42,6 +44,8 @@ pub struct Fmt {
     /// `lock_cursor`.
     keyed_locks: Vec<bool>,
     lock_cursor: Cell<usize>,
+    /// Why parts of the statement were left as written.
+    warnings: RefCell<Vec<String>>,
 }
 
 impl Fmt {
@@ -52,19 +56,30 @@ impl Fmt {
             cursor: Cell::new(0),
             keyed_locks,
             lock_cursor: Cell::new(0),
+            warnings: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Why parts of the formatted statements were left as written.
+    pub fn take_warnings(&self) -> Vec<String> {
+        self.warnings.take()
+    }
+
+    fn warn(&self, w: String) {
+        self.warnings.borrow_mut().push(w);
     }
 
     pub fn statement(&self, stmt: &Statement) -> String {
         let mut out = Vec::new();
         // Comments before the statement (e.g. a header). A standalone comment
         // on the same line as the statement (it has no code before it) is still
-        // a leading comment, so emit it too.
+        // a leading comment, so emit it too. Some statements (`LISTEN`) have
+        // no span, but a comment before any code still leads.
         let start = stmt.span().start.line;
         {
             let mut cur = self.cursor.get();
             while let Some(c) = self.comments.get(cur) {
-                if c.line < start || (c.line == start && !c.trailing) {
+                if c.leading || c.line < start || (c.line == start && !c.trailing) {
                     out.push(c.text.clone());
                     cur += 1;
                 } else {
@@ -92,6 +107,10 @@ impl Fmt {
                 options,
                 ..
             } => match self.create_secret(stmt, secret_type, options) {
+                Some(lines) => out.extend(lines),
+                None => out.push(self.post(&stmt.to_string())),
+            },
+            Statement::CreateFunction(cf) => match self.create_function(cf) {
                 Some(lines) => out.extend(lines),
                 None => out.push(self.post(&stmt.to_string())),
             },
@@ -458,17 +477,7 @@ impl Fmt {
         let (expr, alias_name) = match item {
             SelectItem::UnnamedExpr(e) => (Some(e), None),
             SelectItem::ExprWithAlias { expr, alias } => (Some(expr), Some(alias.to_string())),
-            SelectItem::Wildcard(_) => {
-                line.push('*');
-                out.push(std::mem::take(line));
-                return;
-            }
-            SelectItem::QualifiedWildcard(kind, _) => {
-                line.push_str(&self.post(&kind.to_string()));
-                line.push_str(".*");
-                out.push(std::mem::take(line));
-                return;
-            }
+            // `*` and `t.*`, with any options after them.
             other => {
                 line.push_str(&self.post(&other.to_string()));
                 out.push(std::mem::take(line));
@@ -2180,101 +2189,118 @@ fn set_op_str(op: &SetOperator, q: &SetQuantifier) -> String {
 pub fn voice_not_equal(text: &str, neqs: &[bool]) -> String {
     let emoji = "🤮";
     let mut idx = 0;
-    let mut lines = Vec::new();
-    for line in text.split('\n') {
-        let trimmed = line.trim_start();
-        // Skip comment-only lines (their contents are not SQL).
-        if trimmed.starts_with("--") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
-            lines.push(line.to_string());
+    let mut out = String::with_capacity(text.len());
+    // Byte offsets in `out` of the `<>`s left standing.
+    let mut gross = Vec::new();
+    for chunk in Scanner::new(text) {
+        if chunk.kind != ChunkKind::Code {
+            out.push_str(chunk.text);
             continue;
         }
-        let chars: Vec<char> = line.chars().collect();
-        let mut res = String::with_capacity(line.len());
-        let mut in_string = false;
-        let mut gross = false;
-        let mut j = 0;
-        while j < chars.len() {
-            let c = chars[j];
-            if in_string {
-                res.push(c);
-                if c == '\'' {
-                    if chars.get(j + 1) == Some(&'\'') {
-                        res.push('\'');
-                        j += 2;
-                        continue;
-                    }
-                    in_string = false;
-                }
-                j += 1;
-                continue;
+        let mut rest = chunk.text;
+        while let Some(k) = rest.find("<>") {
+            out.push_str(&rest[..k]);
+            if neqs.get(idx).copied() == Some(true) {
+                out.push_str("!=");
+            } else {
+                gross.push(out.len());
+                out.push_str("<>");
             }
-            if c == '\'' {
-                in_string = true;
-                res.push(c);
-                j += 1;
-                continue;
-            }
-            // A trailing line comment ends the SQL portion of the line.
-            if c == '-' && chars.get(j + 1) == Some(&'-') {
-                res.extend(chars[j..].iter());
-                break;
-            }
-            if c == '<' && chars.get(j + 1) == Some(&'>') {
-                match neqs.get(idx).copied() {
-                    Some(true) => res.push_str("!="),
-                    _ => {
-                        res.push_str("<>");
-                        gross = true;
-                    }
-                }
-                idx += 1;
-                j += 2;
-                continue;
-            }
-            res.push(c);
-            j += 1;
+            idx += 1;
+            rest = &rest[k + 2..];
         }
-        // Voice displeasure, unless this line already carries the emoji (e.g.
-        // on a re-format, where it survives as a real trailing comment).
-        if gross && !res.contains(emoji) {
-            res.push_str("  -- ");
-            res.push_str(emoji);
+        out.push_str(rest);
+    }
+    if gross.is_empty() {
+        return out;
+    }
+
+    // Voice displeasure at the end of each line with a `<>`, unless it
+    // already carries the emoji (e.g. on a re-format, where it survives as a
+    // real trailing comment) or ends inside a string or comment.
+    let open: Vec<(usize, usize)> = Scanner::new(&out)
+        .filter(|c| c.kind != ChunkKind::Code)
+        .map(|c| (c.start, c.start + c.text.len()))
+        .collect();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for line in out.split('\n') {
+        let end = start + line.len();
+        let mut line = line.to_string();
+        let has_gross = gross.iter().any(|&g| start <= g && g < end);
+        let ends_open = open.iter().any(|&(s, e)| s < end && end < e);
+        if has_gross && !ends_open && !line.contains(emoji) {
+            line.push_str("  -- ");
+            line.push_str(emoji);
         }
-        lines.push(res);
+        lines.push(line);
+        start = end + 1;
     }
     lines.join("\n")
 }
 
-/// Token-level normalization of a rendered expression, skipping string
-/// literals: upper-case standard function names (an identifier immediately
+/// The source of a `LANGUAGE sql` function's dollar-quoted body: SQL that's
+/// formatted like any other. Any other body is left as written.
+pub fn sql_function_body(cf: &sqlparser::ast::CreateFunction) -> Option<&str> {
+    use sqlparser::ast::{CreateFunctionBody, Value};
+    if !cf.language.as_ref()?.value.eq_ignore_ascii_case("sql") {
+        return None;
+    }
+    match &cf.function_body {
+        Some(CreateFunctionBody::AsBeforeOptions {
+            body: Expr::Value(v),
+            ..
+        }) => match &v.value {
+            Value::DollarQuotedString(d) => Some(&d.value),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Indent each non-blank line of `text` by `n`, except a line that starts
+/// inside a string literal, where indenting would change the string.
+fn indent_code_lines(text: &str, n: usize) -> String {
+    let strings: Vec<(usize, usize)> = Scanner::new(text)
+        .filter(|c| c.kind == ChunkKind::Str)
+        .map(|c| (c.start, c.start + c.text.len()))
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for line in text.split('\n') {
+        let in_string = strings.iter().any(|&(s, e)| s < start && start < e);
+        if !line.is_empty() && !in_string {
+            out.push_str(&pad(n));
+        }
+        out.push_str(line);
+        out.push('\n');
+        start += line.len() + 1;
+    }
+    out.pop();
+    out
+}
+
+/// Token-level normalization of rendered SQL, skipping string literals and
+/// comments: upper-case standard function names (an identifier immediately
 /// followed by `(`) and bare TRUE/FALSE/NULL.
 fn normalize_tokens(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
+    for chunk in Scanner::new(s) {
+        if chunk.kind == ChunkKind::Code {
+            normalize_code(chunk.text, &mut out);
+        } else {
+            out.push_str(chunk.text);
+        }
+    }
+    out
+}
+
+/// [`normalize_tokens`] for a run of code with no strings or comments in it.
+fn normalize_code(code: &str, out: &mut String) {
+    let chars: Vec<char> = code.chars().collect();
     let mut i = 0;
-    let mut in_string = false;
     while i < chars.len() {
         let c = chars[i];
-        if in_string {
-            out.push(c);
-            if c == '\'' {
-                // Doubled quote escapes within a string literal.
-                if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                    out.push(chars[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '\'' {
-            in_string = true;
-            out.push(c);
-            i += 1;
-            continue;
-        }
         if c.is_ascii_alphabetic() || c == '_' {
             let start = i;
             while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
@@ -2299,5 +2325,4 @@ fn normalize_tokens(s: &str) -> String {
         out.push(c);
         i += 1;
     }
-    out
 }

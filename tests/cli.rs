@@ -130,6 +130,29 @@ fn not_equal_keeps_spelling_and_voices_displeasure() {
 }
 
 #[test]
+fn not_equal_inside_a_string_is_left_alone() {
+    let out = format("select $$a <> b$$ as x, 1 <> 2 as y from t");
+    assert!(out.contains("$$a <> b$$ AS  x\n"), "got:\n{out}");
+    assert!(
+        out.contains("1 <> 2     AS  y  -- \u{1f92e}"),
+        "got:\n{out}"
+    );
+}
+
+#[test]
+fn dollar_quoted_block_passes_through_as_one_statement() {
+    // sqlparser can't parse `DO`, so the block is left as written, but the
+    // semicolons inside it don't split it.
+    let input = "DO $$ BEGIN EXECUTE 'LISTEN project_log'; END $$;\n\nDO $body$\nBEGIN\n    PERFORM 1;\nEND\n$body$;\n";
+    assert_eq!(format(input), input);
+    assert!(
+        warnings(input).contains("left 2 statement(s) unchanged"),
+        "got: {}",
+        warnings(input)
+    );
+}
+
+#[test]
 fn preserves_comments() {
     let out = format("-- header\nselect a, -- trailing\n b from t\n");
     assert!(out.contains("-- header"), "got:\n{out}");

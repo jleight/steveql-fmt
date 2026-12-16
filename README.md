@@ -10,8 +10,9 @@ with [`sqlparser`](https://github.com/apache/datafusion-sqlparser-rs)
 (PostgreSQL dialect) and applies its own layout.
 
 It gives the full treatment to `SELECT` / `WITH`, `MERGE`, `INSERT`, `UPDATE`,
-`DELETE`, `CREATE TABLE`, `ALTER TABLE`, and DuckDB's `CREATE SECRET`, and to the
-query inside `CREATE TABLE ... AS` and `CREATE VIEW`. Other statement kinds are
+`DELETE`, `CREATE TABLE`, `ALTER TABLE`, `CREATE FUNCTION`, and DuckDB's
+`CREATE SECRET`, and to the query inside `CREATE TABLE ... AS` and
+`CREATE VIEW`. Other statement kinds are
 passed through as compact single-line SQL.
 
 ## Installation
@@ -311,6 +312,29 @@ ALTER TABLE IF EXISTS billing.orders
      DROP COLUMN    legacy_code CASCADE
     ,ALTER COLUMN   total       SET DATA TYPE BIGINT
     ,ALTER COLUMN   status      SET NOT NULL
+```
+
+### CREATE FUNCTION
+
+The arguments go one per line on the same grid as a table's columns, with `(`
+right after the function's name. Each option (`RETURNS`, `LANGUAGE`, `STABLE`,
+`PARALLEL`, …) gets its own line, with values aligned on the tabstop past the
+widest keyword. A `LANGUAGE sql` body is formatted like any other SQL, one
+tabstop in from `AS $$`. A body in any other language is left exactly as
+written.
+
+```sql
+CREATE FUNCTION billing.add_tax(
+     amount NUMERIC
+    ,rate   NUMERIC DEFAULT 0.07
+)
+RETURNS     NUMERIC
+LANGUAGE    sql
+IMMUTABLE
+PARALLEL    SAFE
+AS $$
+    SELECT  amount * (1 + rate)
+$$;
 ```
 
 ## Casing

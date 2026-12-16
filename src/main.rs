@@ -18,14 +18,17 @@ use std::io::{Read, Write};
 use std::ops::ControlFlow;
 use std::process::ExitCode;
 
-use sqlparser::ast::{Statement, TableFactor, VisitMut, VisitorMut};
+use sqlparser::ast::{
+    CreateFunctionBody, Expr, Statement, TableFactor, Value, VisitMut, VisitorMut,
+};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
 use format::Comment;
 use scan::{
-    has_ignore_directive, scan_not_equals, split_statements, swap_lock_strengths, swap_placeholders,
+    has_ignore_directive, scan_not_equals, split_statements, swap_lock_strengths,
+    swap_placeholders, ChunkKind, Scanner,
 };
 
 fn main() -> ExitCode {
@@ -142,27 +145,7 @@ fn run_files(files: &[String], opts: &Opts) -> ExitCode {
 /// blocks) is passed through unchanged with a warning, so a file is never
 /// destroyed.
 pub(crate) fn format_sql(input: &str) -> (String, Option<String>) {
-    // Split into statements first and format each independently, so a file that
-    // mixes formattable SQL with something we can't parse (e.g. a SQLMesh
-    // `MODEL (...)` block) still gets the parts we understand formatted, with
-    // the rest passed through unchanged.
-    let mut pieces = Vec::new();
-    let mut errors = Vec::new();
-    for (text, terminated) in split_statements(input) {
-        if text.trim().is_empty() {
-            continue;
-        }
-        let (mut piece, err) = format_statement(&text);
-        if let Some(e) = err {
-            errors.push(e);
-        }
-        if terminated {
-            piece.push(';');
-        }
-        pieces.push(piece);
-    }
-
-    let mut body = pieces.join("\n\n");
+    let (mut body, errors) = format_statements(input);
     body.push('\n');
 
     let warning = (!errors.is_empty()).then(|| {
@@ -174,6 +157,29 @@ pub(crate) fn format_sql(input: &str) -> (String, Option<String>) {
     });
 
     (body, warning)
+}
+
+/// Format each statement in `input`, joined by blank lines, with no trailing
+/// newline. Also returns why each statement left unchanged was left that way.
+pub(crate) fn format_statements(input: &str) -> (String, Vec<String>) {
+    // Split into statements first and format each independently, so a file that
+    // mixes formattable SQL with something we can't parse (e.g. a SQLMesh
+    // `MODEL (...)` block) still gets the parts we understand formatted, with
+    // the rest passed through unchanged.
+    let mut pieces = Vec::new();
+    let mut errors = Vec::new();
+    for (text, terminated) in split_statements(input) {
+        if text.trim().is_empty() {
+            continue;
+        }
+        let (mut piece, err) = format_statement(&text);
+        errors.extend(err);
+        if terminated {
+            piece.push(';');
+        }
+        pieces.push(piece);
+    }
+    (pieces.join("\n\n"), errors)
 }
 
 /// Format a single statement chunk. Returns the formatted text (no trailing
@@ -199,6 +205,7 @@ fn format_statement(chunk: &str) -> (String, Option<String>) {
                 .join("\n\n");
             // Restore not-equal spellings (and add 🤮 for `<>`) in source order.
             let formatted = format::voice_not_equal(&body, &scan_not_equals(trimmed));
+            let warnings = fmt.take_warnings();
             // The layout is rebuilt from the parts of the AST the formatter
             // knows about, so anything it doesn't know would vanish. Re-parse
             // the result and refuse it unless it says the same thing.
@@ -208,7 +215,10 @@ fn format_statement(chunk: &str) -> (String, Option<String>) {
                     Some("formatting it would have changed what it means".to_string()),
                 );
             }
-            (formatted, None)
+            (
+                formatted,
+                (!warnings.is_empty()).then(|| warnings.join("; ")),
+            )
         }
         // Empty parse (e.g. a comment-only chunk) — pass through, no error.
         Ok(_) => (trimmed.to_string(), None),
@@ -237,11 +247,12 @@ fn same_meaning(original: Vec<Statement>, keyed_locks: &[bool], formatted: &str)
 }
 
 /// Render statements for comparison, normalizing what the style rewrites
-/// without changing meaning: keyword and function-name case, `AS` before a
-/// table alias, and `INNER` / `OUTER` in join keywords.
+/// without changing meaning: keyword and function-name case (outside string
+/// literals), `AS` before a table alias, `INNER` / `OUTER` in join keywords,
+/// and the layout of a `LANGUAGE sql` function's body.
 fn canonical(mut statements: Vec<Statement>) -> String {
-    struct DropAliasAs;
-    impl VisitorMut for DropAliasAs {
+    struct Normalize;
+    impl VisitorMut for Normalize {
         type Break = ();
         fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
             if let TableFactor::Table { alias: Some(a), .. }
@@ -251,13 +262,44 @@ fn canonical(mut statements: Vec<Statement>) -> String {
             }
             ControlFlow::Continue(())
         }
+        fn pre_visit_statement(&mut self, stmt: &mut Statement) -> ControlFlow<()> {
+            if let Statement::CreateFunction(cf) = stmt {
+                let body = format::sql_function_body(cf).and_then(|src| {
+                    let (prepared, _, _) = prepare(src);
+                    let parsed = Parser::parse_sql(&PostgreSqlDialect {}, &prepared).ok()?;
+                    Some(canonical(parsed))
+                });
+                if let (
+                    Some(body),
+                    Some(CreateFunctionBody::AsBeforeOptions {
+                        body: Expr::Value(v),
+                        ..
+                    }),
+                ) = (body, &mut cf.function_body)
+                {
+                    if let Value::DollarQuotedString(d) = &mut v.value {
+                        d.value = body;
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
     }
-    let _ = statements.visit(&mut DropAliasAs);
-    statements
+    let _ = statements.visit(&mut Normalize);
+    let text = statements
         .iter()
-        .map(|s| s.to_string().to_lowercase())
+        .map(|s| s.to_string())
         .collect::<Vec<_>>()
-        .join(";\n")
+        .join(";\n");
+    let mut lowered = String::with_capacity(text.len());
+    for chunk in Scanner::new(&text) {
+        if chunk.kind == ChunkKind::Code {
+            lowered.push_str(&chunk.text.to_lowercase());
+        } else {
+            lowered.push_str(chunk.text);
+        }
+    }
+    lowered
         .replace(" inner join ", " join ")
         .replace(" left outer join ", " left join ")
         .replace(" right outer join ", " right join ")
@@ -280,6 +322,7 @@ fn collect_comments(src: &str) -> Vec<Comment> {
                 comments.push(Comment {
                     line: t.span.start.line,
                     trailing: t.span.start.line == last_code_line,
+                    leading: last_code_line == 0,
                     text,
                 });
             }
@@ -287,6 +330,7 @@ fn collect_comments(src: &str) -> Vec<Comment> {
                 comments.push(Comment {
                     line: t.span.start.line,
                     trailing: t.span.start.line == last_code_line,
+                    leading: last_code_line == 0,
                     text: format!("/*{c}*/"),
                 });
             }
